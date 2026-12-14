@@ -14,6 +14,10 @@ window.Online = (function () {
     { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' }
   ];
 
+  // 직접 연결이 안 될 때(학교·회사 네트워크 등) 메시지를 대신 전달해 주는 공개 MQTT 서버들
+  var BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+  var RELAY_AFTER = 3000;   // 직접 연결이 이 시간 안에 안 열리면 우회 통로 사용
+
   var gen = 0;           // 끊고 다시 시작하면 늦게 온 옛 이벤트를 무시하려고
   var ws = null, wsBeat = null, myId = null;
   var role = null;       // 'host' | 'guest'
@@ -24,6 +28,8 @@ window.Online = (function () {
   var extra = null;      // 방장: 꽉 찬 방에 들어온 세 번째 사람 (안내만 하고 끊음)
   var beat = null;
   var lastStart = 0;
+  var lastSeed = 0;
+  var gotWelcome = false;   // 참가자: 방장에게서 시작 정보를 받았는지
 
   function available() { return typeof RTCPeerConnection === 'function' && typeof WebSocket === 'function'; }
 
@@ -64,18 +70,91 @@ window.Online = (function () {
     if (ws) { var s = ws; ws = null; try { s.close(); } catch (e) { /* 무시 */ } }
   }
 
+  // ---------- 우회 통로 (MQTT, 아주 작은 클라이언트) ----------
+  function mstr(t) { var b = Array.from(new TextEncoder().encode(t)); return [b.length >> 8, b.length & 255].concat(b); }
+  function remLen(n) { var out = []; do { var d = n % 128; n = Math.floor(n / 128); if (n > 0) d |= 128; out.push(d); } while (n > 0); return out; }
+  // 두 서버에 동시에 붙고, 보낼 땐 붙은 곳 모두로 보냄 (중복은 받는 쪽에서 걸러냄)
+  function Relay(subTopic, pubTopic, onText) {
+    var socks = [];
+    BROKERS.forEach(function (url) {
+      var ws;
+      try { ws = new WebSocket(url, 'mqtt'); } catch (e) { return; }
+      ws.binaryType = 'arraybuffer';
+      var S = { ws: ws, ready: false, ping: null };
+      socks.push(S);
+      ws.onopen = function () {
+        var body = mstr('MQTT').concat([4, 2, 0, 60], mstr('ta' + Math.random().toString(36).slice(2, 12)));
+        raw(S, [0x10].concat(remLen(body.length), body));
+      };
+      ws.onmessage = function (e) { parse(S, new Uint8Array(e.data)); };
+      ws.onclose = ws.onerror = function () { S.ready = false; clearInterval(S.ping); };
+    });
+    function raw(S, arr) { try { S.ws.send(new Uint8Array(arr)); } catch (e) { /* 무시 */ } }
+    function parse(S, b) {
+      var i = 0;
+      while (i < b.length) {
+        var head = b[i], mult = 1, len = 0, j = i + 1, d;
+        do { d = b[j++]; len += (d & 127) * mult; mult *= 128; } while ((d & 128) && j < b.length);
+        var p = b.subarray(j, j + len);
+        var type = head >> 4;
+        if (type === 2 && p[1] === 0) {            // 접속됨 → 구독
+          var body = [0, 1].concat(mstr(subTopic), [0]);
+          raw(S, [0x82].concat(remLen(body.length), body));
+          S.ready = true;
+          S.ping = setInterval(function () { raw(S, [0xC0, 0]); }, 30000);
+        } else if (type === 3) {                   // 메시지 도착
+          var tl = (p[0] << 8) | p[1];
+          var off = 2 + tl + (((head >> 1) & 3) ? 2 : 0);
+          try { onText(new TextDecoder().decode(p.subarray(off))); } catch (e) { /* 무시 */ }
+        }
+        i = j + len;
+      }
+    }
+    return {
+      send: function (text) {
+        var body = mstr(pubTopic).concat(Array.from(new TextEncoder().encode(text)));
+        var pkt = [0x30].concat(remLen(body.length), body);
+        socks.forEach(function (S) { if (S.ready) raw(S, pkt); });
+      },
+      close: function () {
+        socks.forEach(function (S) { clearInterval(S.ping); try { S.ws.close(); } catch (e) { /* 무시 */ } });
+        socks = [];
+      }
+    };
+  }
+
+  function startRelay(L) {
+    if (L.relay || L.dead || L.extra) return;
+    var base = 'typingarcade/v1/' + L.gid + '/';
+    var toHost = base + 'h', toGuest = base + 'g';
+    var mine = role === 'host' ? toHost : toGuest, theirs = role === 'host' ? toGuest : toHost;
+    L.relay = Relay(mine, theirs, function (text) {
+      var m; try { m = JSON.parse(text); } catch (e) { return; }
+      incoming(L, m);
+    });
+    // 상대가 우회 통로에 들어올 때까지 계속 "여기 있어요" 신호
+    L.relayHello = setInterval(function () {
+      if (L.open || L.dead) { clearInterval(L.relayHello); return; }
+      linkSend(L, { t: 'ping' });
+    }, 1000);
+  }
+
   // ---------- 브라우저끼리 직접 연결 ----------
   // 중계 서버는 PeerJS 형식(type, connectionId 등)이 갖춰진 메시지만 전달해 줘요
-  function newLink(peer, cid) {
-    var L = { pc: new RTCPeerConnection({ iceServers: ICE }), dc: null, peer: peer, open: false, last: Date.now(), cands: [], remoteSet: false,
-      cid: cid || ('dc_' + Math.random().toString(36).slice(2, 12)) };
+  function newLink(peer, cid, gid, onOpen) {
+    // 주소 끝에 ?relay=1 → 직접 연결을 끄고 우회 통로만 시험
+    var cfg = /[?&]relay=1/.test(location.search) ? { iceServers: [], iceTransportPolicy: 'relay' } : { iceServers: ICE };
+    var L = { pc: new RTCPeerConnection(cfg), dc: null, peer: peer, open: false, last: Date.now(), cands: [], remoteSet: false,
+      cid: cid || ('dc_' + Math.random().toString(36).slice(2, 12)), gid: gid, onOpen: onOpen, relay: null, seq: 0, seen: [] };
+    L.relayTimer = setTimeout(function () { if (!L.open) startRelay(L); }, RELAY_AFTER);
     L.pc.onicecandidate = function (e) {
       if (e.candidate) sig({ type: 'CANDIDATE', dst: peer,
         payload: { candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate, type: 'data', connectionId: L.cid } });
     };
     L.pc.onconnectionstatechange = function () {
       var st = L.pc.connectionState;
-      if (st === 'failed' || st === 'closed') dropLink(L);
+      if (st === 'failed') { if (!L.open) startRelay(L); }   // 직접 연결 실패 → 우회 통로
+      else if (st === 'closed' && !L.relay) dropLink(L);
     };
     return L;
   }
@@ -92,23 +171,45 @@ window.Online = (function () {
     if (L.remoteSet) L.pc.addIceCandidate(c).catch(function () {});
     else L.cands.push(c);
   }
-  function wireChannel(L, dc, onOpen) {
+  function fireOpen(L) {
+    if (L.open || L.dead) return;
+    L.open = true; L.last = Date.now();
+    if (L.onOpen) L.onOpen(L);
+  }
+  // 직접 연결이든 우회 통로든 받은 메시지는 여기로 (같은 메시지가 두 길로 오면 한 번만 처리)
+  function incoming(L, m) {
+    if (!m || typeof m !== 'object' || L.dead) return;
+    if (typeof m.q === 'number') {
+      if (L.seen.indexOf(m.q) >= 0) return;
+      L.seen.push(m.q); if (L.seen.length > 300) L.seen.shift();
+    }
+    L.last = Date.now();
+    fireOpen(L);
+    if (m.t === 'ping') return;
+    onLinkMessage(L, m);
+  }
+  function wireChannel(L, dc) {
     L.dc = dc;
-    dc.onopen = function () { L.open = true; L.last = Date.now(); onOpen(L); };
-    dc.onclose = function () { dropLink(L); };
+    dc.onopen = function () { fireOpen(L); };
+    dc.onclose = function () { if (!L.relay) dropLink(L); };
     dc.onmessage = function (e) {
-      L.last = Date.now();
       var m; try { m = JSON.parse(e.data); } catch (err) { return; }
-      if (!m || m.t === 'ping') return;
-      onLinkMessage(L, m);
+      incoming(L, m);
     };
   }
   function linkSend(L, o) {
-    if (L && L.dc && L.dc.readyState === 'open') { try { L.dc.send(JSON.stringify(o)); } catch (e) { /* 무시 */ } }
+    if (!L || L.dead) return;
+    o.q = ++L.seq;
+    var text = JSON.stringify(o);
+    // 우회 통로가 열려 있으면 두 길 모두로 보냄 (한쪽이 반만 되는 경우 대비, 중복은 받는 쪽에서 걸러냄)
+    if (L.dc && L.dc.readyState === 'open') { try { L.dc.send(text); } catch (e) { /* 무시 */ } }
+    if (L.relay) L.relay.send(text);
   }
   function closeLink(L) {
     if (!L) return;
     L.dead = true;
+    clearTimeout(L.relayTimer); clearInterval(L.relayHello);
+    if (L.relay) { L.relay.close(); L.relay = null; }
     try { if (L.dc) L.dc.close(); } catch (e) { /* 무시 */ }
     try { L.pc.close(); } catch (e) { /* 무시 */ }
   }
@@ -143,6 +244,7 @@ window.Online = (function () {
     if (!link || !link.open) return;
     lastStart = Date.now();
     var seed = 1 + Math.floor(Math.random() * 2147483000);
+    lastSeed = seed;
     linkSend(link, { t: 'msg', m: { type: 'start', seed: seed } });
     deliver({ type: 'start', seed: seed });
   }
@@ -154,9 +256,17 @@ window.Online = (function () {
     if (role === 'host') {
       if (L !== link) return;
       if (m.t === 'restart') hostRestart();
+      else if (m.t === 'sync') {
+        // 참가자가 시작 정보를 못 받았다고 함 → 다시 보내기 (내 게임은 그대로)
+        linkSend(L, { t: 'msg', m: { type: 'welcome', slot: 1 } });
+        if (lastSeed) linkSend(L, { t: 'msg', m: { type: 'start', seed: lastSeed } });
+      }
       else if (m.t === 'msg' && m.m && typeof m.m === 'object') deliver(m.m);
     } else {
-      if (m.t === 'msg' && m.m && typeof m.m === 'object') deliver(m.m);
+      if (m.t === 'msg' && m.m && typeof m.m === 'object') {
+        if (m.m.type === 'welcome') gotWelcome = true;
+        deliver(m.m);
+      }
     }
   }
 
@@ -184,6 +294,7 @@ window.Online = (function () {
         if (done) return;
         done = true;
         if (why === 'taken' && tries < 6) host(cb, tries + 1);   // 누가 이미 쓰는 번호 → 다른 번호로
+        else if (why === 'server' && tries < 2) setTimeout(function () { if (g === gen) host(cb, tries + 1); }, 2000);
         else { teardown(); cb(null); }
       },
       message: onHostSignal,
@@ -196,29 +307,25 @@ window.Online = (function () {
       if (link && link.open) {
         // 이미 두 명: 새로 온 사람에게 "꽉 찼어요" 보내고 끊기
         if (extra) closeLink(extra);
-        var X = newLink(m.src, m.payload.connectionId);
+        var X = newLink(m.src, m.payload.connectionId, m.src, function () {
+          linkSend(X, { t: 'msg', m: { type: 'full' } });
+          setTimeout(function () { closeLink(X); }, 800);
+        });
         extra = X;
-        X.pc.ondatachannel = function (e) {
-          wireChannel(X, e.channel, function () {
-            linkSend(X, { t: 'msg', m: { type: 'full' } });
-            setTimeout(function () { closeLink(X); }, 800);
-          });
-        };
         X.extra = true;
+        X.pc.ondatachannel = function (e) { wireChannel(X, e.channel); };
         answer(X, m.payload.sdp);
         return;
       }
       if (link) closeLink(link);
-      var L = newLink(m.src, m.payload.connectionId);
+      var L = newLink(m.src, m.payload.connectionId, m.src, function () {
+        if (L !== link) return;
+        linkSend(L, { t: 'msg', m: { type: 'welcome', slot: 1 } });
+        startBeat();
+        hostStart();
+      });
       link = L;
-      L.pc.ondatachannel = function (e) {
-        wireChannel(L, e.channel, function () {
-          if (L !== link) return;
-          linkSend(L, { t: 'msg', m: { type: 'welcome', slot: 1 } });
-          startBeat();
-          hostStart();
-        });
-      };
+      L.pc.ondatachannel = function (e) { wireChannel(L, e.channel); };
       answer(L, m.payload.sdp);
     } else if (m.type === 'CANDIDATE' && m.payload) {
       if (link && link.peer === m.src) addCand(link, m.payload.candidate);
@@ -234,7 +341,8 @@ window.Online = (function () {
   }
 
   // ---------- 참가자 ----------
-  function find(p, cb) {
+  function find(p, cb, tries) {
+    tries = tries || 0;
     teardown();
     role = 'guest';
     pin = p;
@@ -251,23 +359,36 @@ window.Online = (function () {
     var gid = PREFIX + 'g' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
     openSignal(gid, {
       open: function () {
-        var L = newLink(PREFIX + p);
-        link = L;
-        L.failCb = finish;
-        var dc = L.pc.createDataChannel(L.cid, { ordered: true });
-        wireChannel(L, dc, function () {
+        var L = newLink(PREFIX + p, null, gid, function () {
           L.failCb = null;
           startBeat();
           finish(true);
-          // 연결되고 나면 중계 서버는 필요 없음
+          // 시작 정보가 안 오면 방장에게 다시 요청
+          var asks = 0;
+          var syncT = setInterval(function () {
+            if (g !== gen || gotWelcome || L.dead || ++asks > 8) { clearInterval(syncT); return; }
+            linkSend(L, { t: 'sync' });
+          }, 2000);
+          // 연결되고 나면 서로 찾기 서버는 필요 없음
           setTimeout(function () { if (g === gen) closeSignal(); }, 3000);
         });
+        link = L;
+        L.failCb = finish;
+        wireChannel(L, L.pc.createDataChannel(L.cid, { ordered: true }));
         L.pc.createOffer().then(function (o) { return L.pc.setLocalDescription(o); }).then(function () {
           sig({ type: 'OFFER', dst: L.peer, payload: { sdp: L.pc.localDescription, type: 'data', connectionId: L.cid,
             label: L.cid, reliable: true, serialization: 'json', browser: 'chrome' } });
         }).catch(function () { finish(false, 'p2p'); });
       },
-      fail: function (why) { finish(false, why === 'taken' ? 'server' : why); },
+      fail: function (why) {
+        if (finished || g !== gen) return;
+        if (why === 'server' && tries < 2) {   // 서버가 잠깐 막았을 수 있음 → 조금 뒤 다시
+          finished = true; clearTimeout(timer);
+          setTimeout(function () { if (g === gen) find(p, cb, tries + 1); }, 2000);
+          return;
+        }
+        finish(false, why === 'taken' ? 'server' : why);
+      },
       message: function (m) {
         if (!link) return;
         if (m.type === 'ANSWER' && m.payload && m.payload.sdp) setRemote(link, m.payload.sdp);
@@ -299,13 +420,18 @@ window.Online = (function () {
     if (link) { var L = link; link = null; closeLink(L); }
     if (extra) { closeLink(extra); extra = null; }
     closeSignal();
-    role = null; onMsg = null; onClosed = null; inbox = [];
+    role = null; onMsg = null; onClosed = null; inbox = []; gotWelcome = false; lastSeed = 0;
   }
 
   function isHost() { return role === 'host'; }
 
   return {
     available: available, host: host, find: find, connect: connect, send: send,
-    close: teardown, unhost: teardown, isHost: isHost
+    close: teardown, unhost: teardown, isHost: isHost,
+    // 문제 확인용
+    state: function () {
+      return { role: role, hasHandler: !!onMsg, inbox: inbox.length, link: link && { open: link.open, dc: link.dc && link.dc.readyState,
+        relay: !!link.relay, sent: link.seq, got: link.seen.length, pc: link.pc.connectionState } };
+    }
   };
 })();
