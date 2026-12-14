@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>타자 아케이드</title>
+<link rel="stylesheet" href="css/style.css">
+<link rel="icon" href="icon.png">
+</head>
+<body>
+<div id="app"></div>
+
+<!-- 공통 모듈 -->
+<script src="js/core/words.js"></script>
+<script src="js/core/sound.js"></script>
+<script src="js/core/typing.js"></script>
+<script src="js/core/net.js"></script>
+<script src="js/core/online.js"></script>
+<script src="js/core/arcade.js"></script>
+
+<!-- 게임들: 새 게임은 js/games/<이름>/ 에 만들고 여기 한 줄 추가 -->
+<script src="js/games/snowball/snowball.js"></script>
+
+<script>Arcade.showMenu();</script>
+</body>
+</html>
