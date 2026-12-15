@@ -265,7 +265,10 @@
       p.throwT = 0.32;
       Sound.fire();
       if (mode === 'local' || slot === mySlot) focus.proj = proj;
-      if (isNet && local) N.send({ type: 'throw', angle: angleDeg });
+      if (isNet && local) {
+        proj.tid = ++throwSeq;   // 눈덩이 번호: 명중 메시지가 어느 눈덩이 것인지
+        N.send({ type: 'throw', angle: angleDeg, id: proj.tid });
+      }
     }
 
     function land(proj, target) {
@@ -278,7 +281,6 @@
         });
       }
       Sound.land();
-      if (!proj.auth) enemyLandings.push({ t: Date.now(), x: proj.x, y: proj.y, used: false });
       if (proj.auth && (state === 'play' || state === 'over')) {
         players.forEach(function (q) {
           if (q.slot === proj.owner || q.dead) return;
@@ -290,7 +292,7 @@
           }
           if (dmg > 0) {
             applyDamage(q.slot, dmg, target === q);
-            if (isNet) N.send({ type: 'hit', target: q.slot, dmg: dmg, direct: target === q });
+            if (isNet) N.send({ type: 'hit', target: q.slot, dmg: dmg, direct: target === q, id: proj.tid });
           }
         });
       }
@@ -452,9 +454,11 @@
 
     // ---------- 네트워크전 대기실: 새 게임 / 참가 ----------
     var netRole = null;   // 'host' | 'join'
-    // 가짜 명중 막기: 상대가 "맞혔다"고 보내면, 내 화면에서도 상대 눈덩이가 내 근처에 떨어졌는지 확인
-    var enemyLandings = [];   // 내 화면에서 상대 눈덩이가 떨어진 곳
-    var pendingHits = [];     // 아직 확인 못 한 명중 (눈덩이가 내 화면에선 아직 날아오는 중)
+    // 가짜 명중 막기: 상대가 실제로 던진 눈덩이 하나당 명중은 한 번만 인정
+    // (예전엔 내 화면에서도 같은 곳에 떨어졌는지 봤는데, 컴퓨터마다 속도·지연이 달라 진짜 명중까지 버려지는 문제가 있었음)
+    var throwSeq = 0;         // 내가 던진 눈덩이 번호
+    var enemyThrows = [];     // 상대가 던진 눈덩이 { id, t, used }
+    var pendingHits = [];     // 던지기 메시지보다 먼저 도착한 명중 (잠깐 기다림)
 
     function num(v, lo, hi) {
       var n = Number(v);
@@ -463,13 +467,10 @@
     }
 
     function verifyHit(h) {
-      var me = players[mySlot];
-      if (!me) return false;
       var now = Date.now();
-      for (var i = 0; i < enemyLandings.length; i++) {
-        var L = enemyLandings[i];
-        if (L.used || now - L.t > 3000) continue;
-        if (distToBody(me, L.x, L.y) < SPLASH_R + 60) { L.used = true; return true; }
+      for (var i = 0; i < enemyThrows.length; i++) {
+        var T = enemyThrows[i];
+        if (T.id === h.id && !T.used && now - T.t < 15000) { T.used = true; return true; }
       }
       return false;
     }
@@ -479,7 +480,7 @@
       var now = Date.now();
       pendingHits = pendingHits.filter(function (h) {
         if (verifyHit(h)) { applyDamage(mySlot, h.dmg, h.direct); return false; }
-        return now - h.t < 2500;   // 2.5초 안에 확인 안 되면 버림 (가짜)
+        return now - h.t < 3000;   // 3초 안에 그 눈덩이를 던진 기록이 없으면 버림 (가짜)
       });
     }
     var hostInfo = null;
@@ -632,7 +633,7 @@
         var seed = num(m.seed, 1, 2147483647);
         if (seed === null) return;
         hideOverlay();
-        enemyLandings = []; pendingHits = [];
+        enemyThrows = []; pendingHits = [];
         setupMatch(Math.floor(seed));
         state = 'countdown'; countdown = 3;
         typing.setEnabled(false);
@@ -643,7 +644,13 @@
       }
       else if (m.type === 'throw') {
         var ang = num(m.angle, 0, 90);
-        if (state === 'play' && ang !== null) fire(1 - mySlot, ang, false);
+        if (state === 'play' && ang !== null) {
+          if (typeof m.id === 'number') {
+            enemyThrows.push({ id: m.id, t: Date.now(), used: false });
+            if (enemyThrows.length > 40) enemyThrows.shift();
+          }
+          fire(1 - mySlot, ang, false);
+        }
       }
       else if (m.type === 'hit') {
         // 상대는 나(mySlot)에 대한 명중만 보낼 수 있고, 피해량은 규칙 안의 값만 인정
@@ -652,7 +659,7 @@
         var dmg = num(m.dmg, 0, direct ? DIRECT_DMG : SPLASH_DMG);
         if (!dmg) return;
         dmg = Math.round(dmg);
-        var h = { dmg: dmg, direct: direct, t: Date.now() };
+        var h = { dmg: dmg, direct: direct, t: Date.now(), id: m.id };
         if (verifyHit(h)) applyDamage(mySlot, dmg, direct);
         else pendingHits.push(h);
       }
