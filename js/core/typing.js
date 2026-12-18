@@ -26,6 +26,7 @@ window.TypingBox = function (parent, opts) {
   var lastSubmit = 0;
   var enabled = true;
   var isHangul = /[가-힣]/;
+  var dim = false;   // 다른 글(방어 문장 등)을 치는 중이면 단어는 색칠하지 않음
 
   function render() {
     var v = input.value;
@@ -33,7 +34,7 @@ window.TypingBox = function (parent, opts) {
     for (var i = 0; i < word.length; i++) {
       var sp = document.createElement('span');
       sp.textContent = word[i];
-      if (i < v.length) {
+      if (i < v.length && !dim) {
         if (composing && i === v.length - 1) sp.className = 'cur';
         else sp.className = v[i] === word[i] ? 'ok' : 'bad';
       }
@@ -44,6 +45,8 @@ window.TypingBox = function (parent, opts) {
     if (isHangul.test(word) && /[a-zA-Z]/.test(v)) msg = '한/영 키를 눌러 한글로 바꾸세요';
     else if (!isHangul.test(word) && /[ㄱ-힣]/.test(v)) msg = '한/영 키를 눌러 영어로 바꾸세요';
     hint.textContent = msg;
+    root.classList.toggle('dim', dim);
+    if (opts && opts.onRender) opts.onRender(v, composing);
   }
 
   function submit() {
@@ -77,6 +80,7 @@ window.TypingBox = function (parent, opts) {
     input: input,
     setWord: function (w) { word = w || ''; render(); },
     getWord: function () { return word; },
+    setDim: function (b) { if (dim !== b) { dim = b; render(); } },
     clear: function () { input.value = ''; render(); },
     focus: function () { if (enabled) input.focus(); },
     setEnabled: function (b) {

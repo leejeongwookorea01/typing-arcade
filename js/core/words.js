@@ -36,9 +36,28 @@ window.Words = (function () {
 
   var lists = { ko: ko, en: en };
 
+  // 방어 문장 (인터넷 대전): 짧은 문장, 치면 방패를 들어요
+  var shields = {
+    ko: [
+      '눈덩이 따위 무섭지 않아', '방패를 높이 들어라', '나는 끄떡없다', '단단한 얼음 방패',
+      '한 발짝도 물러서지 마', '겨울은 나의 편이야', '오늘은 내가 이긴다', '막아라 막아',
+      '차가운 바람이 분다', '눈사람도 나를 돕는다', '절대 맞지 않을 거야', '튼튼한 방패 준비',
+      '눈 오는 날은 즐거워', '침착하게 막아내자', '내 방패는 최고야', '꽁꽁 언 얼음벽',
+      '하나도 안 아프지롱', '방어 태세 완료', '눈싸움의 달인', '조심조심 막아보자'
+    ],
+    en: [
+      'shield up now', 'you cannot hit me', 'ice wall rises', 'stay strong and calm',
+      'block that snow', 'winter is on my side', 'not today friend', 'my shield is ready',
+      'cold wind blows', 'nothing gets through', 'hold the line', 'safe behind ice',
+      'snow cannot stop me', 'brave and strong', 'guard is up', 'try again later',
+      'frozen wall of ice', 'stand your ground', 'super shield on', 'no hit for you'
+    ]
+  };
+
   // 최근에 나온 단어는 피해서 뽑는 출제기
-  function Picker(lang) {
-    var list = lists[lang] || ko;
+  function Picker(lang, source) {
+    var src = source || lists;
+    var list = src[lang] || src.ko;
     var recent = [];
     this.next = function () {
       var w, guard = 0;
@@ -52,5 +71,5 @@ window.Words = (function () {
     };
   }
 
-  return { lists: lists, Picker: Picker };
+  return { lists: lists, shields: shields, Picker: Picker };
 })();

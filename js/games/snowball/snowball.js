@@ -176,7 +176,15 @@
     var prompt = el('div', 'sb-prompt');
     bottom.appendChild(prompt);
     wrap.appendChild(bottom);
-    var typing = new TypingBox(bottom, { onSubmit: onSubmit });
+    var typing = new TypingBox(bottom, { onSubmit: onSubmit, onRender: onTypingRender });
+
+    // 방어 문장 (인터넷 대전 전용): 공격 단어 위에 작게. 치면 방패를 들어요 (한 번에 하나만)
+    var defOn = mode === 'online';
+    var shieldPicker = defOn ? new Words.Picker(opts.lang, Words.shields) : null;
+    var defText = '';
+    var defEl = el('div', 'sb-def hidden');
+    if (defOn) typing.el.insertBefore(defEl, typing.el.firstChild);
+    var awaitDeath = 0;   // 상대가 쓰러진 걸 상대 화면에서 확인해 줄 때까지 잠깐 기다림
 
     var overlay = el('div', 'sb-overlay hidden');
     wrap.appendChild(overlay);
@@ -211,6 +219,9 @@
         { slot: 0, x: world.p1x, y: world.p1y, facing: 1, hp: HP_MAX, shown: HP_MAX, throwT: 0, hitT: 0, dead: false, knockT: -1, queued: null },
         { slot: 1, x: world.p2x, y: world.p2y, facing: -1, hp: HP_MAX, shown: HP_MAX, throwT: 0, hitT: 0, dead: false, knockT: -1, queued: null }
       ];
+      players.forEach(function (p) { p.shield = false; p.shieldT = 0; p.shieldBreakT = 0; p.lastBreak = 0; p.confirmedHp = HP_MAX; });
+      awaitDeath = 0;
+      defText = defOn ? shieldPicker.next() : '';
       projectiles = []; particles = []; texts = [];
       ctrl.phase = 'idle'; ctrl.angle = 0; ctrl.dir = 1;
       focus.proj = null; focus.hold = 0;
@@ -219,11 +230,87 @@
       cam.x = me.x + me.facing * 260; cam.y = me.y - 170;
       hideOverlay();
       updateHud();
+      refreshDef();
+    }
+
+    // ---------- 방어 문장 ----------
+    function prefixLen(v, t, composing) {
+      var n = composing ? v.length - 1 : v.length, i = 0;
+      while (i < n && i < t.length && v[i] === t[i]) i++;
+      if (composing && i === n && t.length > n) i += 0.5;   // 조합 중인 마지막 글자
+      return i;
+    }
+    function onTypingRender(v, composing) {
+      if (!defOn || !defEl) return;
+      var me = players[mySlot];
+      if (state !== 'play' || !me || me.dead) { defEl.classList.add('hidden'); typing.setDim(false); return; }
+      defEl.classList.remove('hidden');
+      if (me.shield || !defText) {
+        typing.setDim(false);
+        defEl.innerHTML = '<span class="lbl held">🛡 방패 들고 있음 · 한 번 막으면 부서져요</span>';
+        return;
+      }
+      var toDef = !!v && prefixLen(v, defText, composing) > prefixLen(v, typing.getWord(), composing);
+      typing.setDim(toDef);
+      var html = '<span class="lbl">🛡 방어</span>';
+      for (var i = 0; i < defText.length; i++) {
+        var c = defText[i] === ' ' ? '&nbsp;' : defText[i].replace(/&/g, '&amp;').replace(/</g, '&lt;');
+        var cls = '';
+        if (toDef && i < v.length) cls = (composing && i === v.length - 1) ? 'cur' : (v[i] === defText[i] ? 'ok' : 'bad');
+        html += '<span class="' + cls + '">' + c + '</span>';
+      }
+      defEl.innerHTML = html;
+    }
+    function refreshDef() { if (defOn) onTypingRender(typing.input.value || '', false); }
+
+    function raiseShield() {
+      var me = players[mySlot];
+      if (!me || me.dead || me.shield) return;   // 방패는 하나만
+      me.shield = true; me.shieldT = 0;
+      defText = '';
+      Sound.shield();
+      texts.push({ x: me.x, y: me.y - 135, text: '방패!', life: 1, color: '#bfe9ff', small: true });
+      N.send({ type: 'shield' });
+      refreshDef(); updateHud();
+    }
+
+    function breakShield(p) {
+      p.shield = false;
+      p.shieldBreakT = 0.5;
+      p.lastBreak = Date.now();
+      var bx = p.x + p.facing * 22, by = p.y - 50;
+      for (var i = 0; i < 16; i++) particles.push({
+        x: bx, y: by, vx: (Math.random() - 0.3) * 380 * p.facing, vy: -160 - Math.random() * 320,
+        r: 2.5 + Math.random() * 4, life: 0.5 + Math.random() * 0.4, c: i % 3 ? '#cdefff' : TEAM[p.slot].main
+      });
+      texts.push({ x: p.x, y: p.y - 120, text: '막았다!', life: 1.2, color: '#8fe0ff' });
+      Sound.block();
+      shakeT = 0.15;
+      if (p.slot === mySlot && defOn) defText = shieldPicker.next();
+      refreshDef(); updateHud();
+    }
+
+    function endGame() {
+      if (state !== 'play') return;
+      state = 'over'; overTimer = 1.4; typing.setEnabled(false); typing.setWord(''); updatePrompt();
+      refreshDef();
+    }
+
+    // 맞은 쪽(나)이 결과를 알려 줌 → 상대 화면의 내 체력·방패를 맞춤
+    function sendState(blocked) {
+      var me = players[mySlot];
+      if (!isNet || !me) return;
+      N.send({ type: 'state', hp: me.hp, shield: !!me.shield, blocked: !!blocked, x: Math.round(me.x) });
+    }
+    function takeHit(h) {
+      var res = applyDamage(mySlot, h.dmg, h.direct);
+      sendState(res === 'blocked');
     }
 
     // ---------- 입력 ----------
     function onSubmit(text) {
       if (state !== 'play') return;
+      if (defOn && defText && text === defText) { typing.clear(); raiseShield(); return; }
       if (ctrl.phase === 'wait') return;
       if (text !== typing.getWord()) {
         Sound.wrong(); typing.shake(); typing.clear();
@@ -309,6 +396,7 @@
     function applyDamage(slot, dmg, direct) {
       var p = players[slot];
       if (!p || p.dead) return;
+      if (p.shield) { breakShield(p); return 'blocked'; }   // 방패가 대신 맞고 부서짐
       p.hp = Math.max(0, p.hp - dmg);
       p.hitT = 0.45;
       if (direct || p.hp <= 0) knockDown(p);
@@ -317,9 +405,12 @@
       if (direct) shakeT = 0.25;
       if (p.hp <= 0) {
         p.dead = true;
-        if (state === 'play') { state = 'over'; overTimer = 1.4; typing.setEnabled(false); typing.setWord(''); updatePrompt(); }
+        // 상대가 쓰러진 건 상대 화면의 확인(state)을 잠깐 기다림 (그 사이 방패를 들었을 수도 있어서)
+        if (isNet && slot !== mySlot) awaitDeath = Date.now();
+        else endGame();
       }
       updateHud();
+      return 'hit';
     }
 
     // ---------- 넘어지기 ----------
@@ -432,6 +523,7 @@
         if (mode === 'local') t = '<span style="color:' + TEAM[turn].css + '">' + TEAM[turn].name + '</span> · ' + t;
       } else if (state === 'countdown') t = '준비!';
       prompt.innerHTML = t;
+      refreshDef();
     }
 
     function updateHud() {
@@ -440,7 +532,7 @@
         hpEls[i].trail.style.width = (p.hp / HP_MAX * 100) + '%';
         var name = TEAM[i].name;
         if (isNet) name = (i === mySlot ? '나' : '상대') + ' (' + TEAM[i].name + ')';
-        hpEls[i].lbl.textContent = name + ' ' + p.hp;
+        hpEls[i].lbl.textContent = name + ' ' + p.hp + (p.shield ? ' 🛡' : '');
       });
     }
 
@@ -479,7 +571,7 @@
       if (!pendingHits.length) return;
       var now = Date.now();
       pendingHits = pendingHits.filter(function (h) {
-        if (verifyHit(h)) { applyDamage(mySlot, h.dmg, h.direct); return false; }
+        if (verifyHit(h)) { takeHit(h); return false; }
         return now - h.t < 3000;   // 3초 안에 그 눈덩이를 던진 기록이 없으면 버림 (가짜)
       });
     }
@@ -660,8 +752,38 @@
         if (!dmg) return;
         dmg = Math.round(dmg);
         var h = { dmg: dmg, direct: direct, t: Date.now(), id: m.id };
-        if (verifyHit(h)) applyDamage(mySlot, dmg, direct);
+        if (verifyHit(h)) takeHit(h);
         else pendingHits.push(h);
+      }
+      else if (m.type === 'shield') {
+        var es = players[1 - mySlot];
+        if (state === 'play' && es && !es.dead && !es.shield && Date.now() - es.lastBreak > 800) {
+          es.shield = true; es.shieldT = 0; Sound.shield(); updateHud();
+        }
+      }
+      else if (m.type === 'state') {
+        var e = players[1 - mySlot];
+        if (!world || !e || (state !== 'play' && state !== 'over')) return;
+        var hpv = num(m.hp, 0, HP_MAX);
+        if (hpv === null) return;
+        hpv = Math.round(Math.min(hpv, e.confirmedHp));   // 체력 늘리기 조작 방지
+        e.confirmedHp = hpv;
+        if (hpv > e.hp) {
+          // 내 화면에선 맞았는데 상대는 그 순간 방패로 막았음 → 되돌림
+          e.hp = hpv;
+          if (e.dead && hpv > 0) { e.dead = false; awaitDeath = 0; }
+          if (m.blocked) texts.push({ x: e.x, y: e.y - 120, text: '막았다!', life: 1.2, color: '#8fe0ff' });
+        } else e.hp = hpv;
+        var wasShield = e.shield;
+        e.shield = m.shield === true;
+        if (wasShield && !e.shield && m.blocked && e.shieldBreakT <= 0) breakShield(e);
+        var xv = num(m.x, 0, W);
+        if (xv !== null && Math.abs(xv - e.x) > 2 && Math.abs(xv - e.x) < 200) { e.x = xv; e.y = world.ground(xv); }
+        if (hpv <= 0) {
+          if (!e.dead) { e.dead = true; knockDown(e); }
+          awaitDeath = 0; endGame();
+        }
+        updateHud();
       }
       else if (m.type === 'left') {
         state = 'lobby';
@@ -696,6 +818,7 @@
       }
 
       if (isNet) checkPendingHits();
+      if (awaitDeath && Date.now() - awaitDeath > 2500) { awaitDeath = 0; endGame(); }   // 확인이 안 와도 끝냄
 
       if (state === 'play' && ctrl.phase === 'aim') {
         ctrl.angle += ctrl.dir * ANGLE_SPEED * dt;
@@ -733,6 +856,8 @@
 
       players.forEach(function (p) {
         p.throwT = Math.max(0, p.throwT - dt);
+        p.shieldT += dt;
+        if (p.shieldBreakT > 0) p.shieldBreakT = Math.max(0, p.shieldBreakT - dt);
         p.hitT = Math.max(0, p.hitT - dt);
         if (p.knockT >= 0) {
           p.knockT += dt;
@@ -940,6 +1065,7 @@
       ctx.fillStyle = '#fff';
       particles.forEach(function (p) {
         ctx.globalAlpha = Math.min(1, p.life * 2);
+        ctx.fillStyle = p.c || '#fff';
         circle(ctx, sx(p.x), sy(p.y), p.r * S); ctx.fill();
       });
       ctx.globalAlpha = 1;
@@ -1013,6 +1139,7 @@
         armA = -2.5 + k * 3.3;
       } else if (isAiming) armA = -2.5;
       else armA = 1.15;
+      if ((p.shield || p.shieldBreakT > 0) && ps.rf < 0.3) drawShield(p, team, isAiming);
       var shX = -2, shY = -42;
       var hx = shX + Math.cos(armA) * 20, hy = shY + Math.sin(armA) * 20;
       ctx.strokeStyle = team.dark; ctx.lineWidth = 8; ctx.lineCap = 'round';
@@ -1040,6 +1167,59 @@
       } else {
         circle(ctx, 1, -61, 1.9); ctx.fill();
         circle(ctx, 8, -61, 1.9); ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 방패: 앞쪽 팔로 몸 앞에 듦. 던질 때는 방패를 옆으로 젖혀 길을 터 주고, 조준할 땐 살짝 내림
+    function drawShield(p, team, isAiming) {
+      var up = Math.min(1, p.shieldT / 0.18);
+      var th = p.throwT > 0 ? Math.sin((1 - p.throwT / 0.32) * Math.PI) : 0;
+      var ak = isAiming ? 1 : 0;
+      var cx = 16 + th * 7 - ak * 2, cy = -36 + (1 - up) * 18 + th * 9 + ak * 5;
+      var rot = th * 0.6 + ak * 0.18;
+      ctx.save();
+      // 방패 쥔 팔
+      ctx.strokeStyle = team.dark; ctx.lineWidth = 7; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(4, -42); ctx.lineTo(cx - 4, cy + 2); ctx.stroke();
+      ctx.translate(cx, cy);
+      ctx.rotate(rot);
+      if (!p.shield && p.shieldBreakT > 0) {      // 부서지는 중: 두 조각으로 갈라져 날아감
+        var b = 1 - p.shieldBreakT / 0.5;
+        ctx.globalAlpha = Math.max(0, 1 - b * 1.2);
+        [[-1, -0.5], [1, 0.6]].forEach(function (d) {
+          ctx.save();
+          ctx.translate(d[1] * b * 16, d[0] * b * 14 + b * b * 20);
+          ctx.rotate(d[0] * b * 0.9);
+          ctx.beginPath();
+          if (d[0] < 0) { ctx.ellipse(0, 0, 11, 20, 0, Math.PI, Math.PI * 2); ctx.lineTo(-11, 2); }
+          else { ctx.ellipse(0, 0, 11, 20, 0, 0, Math.PI); ctx.lineTo(11, -2); }
+          ctx.closePath();
+          ctx.fillStyle = '#eaf8ff'; ctx.fill();
+          ctx.lineWidth = 3; ctx.strokeStyle = '#1c2547'; ctx.stroke();
+          ctx.restore();
+        });
+        ctx.restore();
+        return;
+      }
+      ctx.beginPath(); ctx.ellipse(0, 0, 11, 20, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#eaf8ff'; ctx.fill();
+      ctx.lineWidth = 3.5; ctx.strokeStyle = '#1c2547'; ctx.stroke();
+      ctx.beginPath(); ctx.ellipse(0, 0, 7.5, 15.5, 0, 0, Math.PI * 2);
+      ctx.lineWidth = 2.5; ctx.strokeStyle = team.main; ctx.stroke();
+      // 가운데 팀 색 눈꽃 무늬
+      ctx.strokeStyle = team.main; ctx.lineWidth = 2;
+      for (var k = 0; k < 3; k++) {
+        var a = k * Math.PI / 3;
+        ctx.beginPath(); ctx.moveTo(Math.cos(a) * -5, Math.sin(a) * -7); ctx.lineTo(Math.cos(a) * 5, Math.sin(a) * 7); ctx.stroke();
+      }
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.beginPath(); ctx.ellipse(-4, -8, 2.5, 5, -0.3, 0, Math.PI * 2); ctx.fill();
+      // 반짝 (막 들었을 때)
+      if (p.shieldT < 0.4) {
+        ctx.globalAlpha = 1 - p.shieldT / 0.4;
+        ctx.lineWidth = 2; ctx.strokeStyle = '#fff';
+        ctx.beginPath(); ctx.ellipse(0, 0, 11 + p.shieldT * 30, 20 + p.shieldT * 30, 0, 0, Math.PI * 2); ctx.stroke();
       }
       ctx.restore();
     }
@@ -1182,7 +1362,7 @@
     desc: '단어를 쳐서 각도를 잡고, 한 번 더 쳐서 눈덩이 발사!',
     modes: [
       { id: 'local', title: '한 PC 턴제', desc: '한 컴퓨터에서 번갈아 가며 대결' },
-      { id: 'online', title: '인터넷 대전', desc: '인터넷만 되면 어디서든! 새 게임 또는 참가 (비밀번호 4자리)' },
+      { id: 'online', title: '인터넷 대전', desc: '인터넷만 되면 어디서든! 방어 문장을 치면 방패도 들 수 있어요 (비밀번호 4자리)' },
       { id: 'net', title: '네트워크전', desc: '컴퓨터 2대로 동시에! 새 게임 또는 참가 (비밀번호 4자리)', needsServer: true }
     ],
     create: create

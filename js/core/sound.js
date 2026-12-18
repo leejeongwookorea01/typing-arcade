@@ -49,6 +49,8 @@ window.Sound = (function () {
     fire: function () { noise(0.28, 0.25, 600, 2500); },
     land: function () { noise(0.2, 0.18, 700, 300); },
     hit: function () { tone(220, 0.25, 'square', 0.12, 70); noise(0.22, 0.25, 900, 300); },
+    shield: function () { tone(520, 0.08, 'triangle', 0.07, 880); tone(880, 0.12, 'triangle', 0.05, 1320, 0.07); },
+    block: function () { tone(1400, 0.05, 'square', 0.06, 600); tone(300, 0.25, 'sawtooth', 0.05, 90, 0.02); },
     wrong: function () { tone(150, 0.18, 'sawtooth', 0.07); },
     turn: function () { tone(880, 0.1, 'sine', 0.12); tone(1320, 0.16, 'sine', 0.12, null, 0.09); },
     count: function () { tone(600, 0.12, 'square', 0.07); },

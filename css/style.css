@@ -197,3 +197,13 @@ button { font-family: inherit; }
 @keyframes sbPulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.1); } }
 .btn:disabled { opacity: .6; cursor: default; }
 .quit-btn { position: absolute; top: 18px; right: 22px; }
+
+/* 방어 문장 (인터넷 대전) */
+.sb-def { font-size: 17px; font-weight: 800; color: #6b7894; margin: 0 0 6px; letter-spacing: 1px; min-height: 22px; }
+.sb-def.hidden { display: none; }
+.sb-def .lbl { display: inline-block; background: #e3f4ff; color: #1b86c9; border-radius: 8px; padding: 1px 8px; margin-right: 8px; font-size: 14px; letter-spacing: 0; }
+.sb-def .lbl.held { background: #d4f5df; color: #1f8a4c; }
+.sb-def span.ok { color: #1fa85a; }
+.sb-def span.bad { color: #e5383b; }
+.sb-def span.cur { color: #9aa3b8; }
+.tb.dim .tb-target { opacity: .35; }
